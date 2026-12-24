@@ -9,6 +9,8 @@ build/
 
 # Credentials and per-machine files — NEVER commit
 credentials/
+install/*/downloads/
+_new/
 *.json
 !settings.example.json
 settings.json
@@ -27,4 +29,3 @@ tests/data/
 legacy/
 test_images/
 screenshots/
-offline_packages/

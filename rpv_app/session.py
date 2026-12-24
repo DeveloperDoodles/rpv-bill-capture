@@ -1,40 +1,45 @@
 """
-The capture workflow, without any UI: read a bill, check duplicates, save it.
+The capture workflow, without any UI: read a bill, check it isn't in Kaarya yet, send it.
 
-Kept separate from the Tkinter window so it can be tested.
+Kept separate from the windows so it can be tested.
 """
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Optional
 
 from . import capture
-from .bill import Bill, read_bill
+from .bill import Bill, check_known_code, read_bill
 from .config import Settings
-from .sheet import SheetClient
+from .kaarya import (Duplicate, KaaryaClient, KaaryaError, NotSignedIn, Refused, Unreachable, describe_existing,
+                     kaarya_bill_no)
 from .store import AuditLog, PendingQueue
 
 
 @dataclass
 class SaveResult:
-    status: str          # "written" | "queued" | "dry_run"
+    status: str          # "saved" | "queued" | "practice" | "duplicate" | "refused" | "signin"
     message: str
-    row: Optional[int] = None
+    serial: Optional[int] = None  # Kaarya's SI No of the day
+
+    @property
+    def done(self) -> bool:
+        """The bill is dealt with: the clerk can go to the next one."""
+        return self.status in ("saved", "queued", "practice")
 
 
 @dataclass
 class Stats:
     captured: int = 0
-    written: int = 0
+    saved: int = 0
     queued: int = 0
     skipped: int = 0
-    duplicates: int = 0
-    reviewed: int = 0
+    corrected: int = 0
 
 
-def _same_amount(a: str, b: str) -> bool:
+def same_amount(a, b) -> bool:
     try:
         return abs(float(str(a).replace(",", "")) - float(str(b).replace(",", ""))) < 0.005
     except ValueError:
@@ -45,202 +50,180 @@ def _same_amount(a: str, b: str) -> bool:
 class Session:
     settings: Settings
     calibration: dict
-    sheet: Optional[SheetClient] = None
-    dry_run: bool = False
+    kaarya: Optional[KaaryaClient] = None
+    practice: bool = False
     party_codes: dict = field(default_factory=dict)
     audit: AuditLog = field(default_factory=AuditLog)
     queue: PendingQueue = field(default_factory=PendingQueue)
     stats: Stats = field(default_factory=Stats)
-    last_written: Optional[tuple] = None   # (row, invoice)
-    session_invoices: dict = field(default_factory=dict)  # invoice → where it went
+    username: str = ""                    # who signed in last (kept when the sign-in expires)
+    last_saved: Optional[dict] = None     # Kaarya's own record of the last bill, for "Correct last bill"
+    known_codes: Optional[dict] = None    # party codes already used in Kaarya (fetched once)
+    taken: dict = field(default_factory=dict)  # bill numbers handled in this session → what happened
 
     # ── Reading ──────────────────────────────────────────────────────────
 
     def read_screen(self, frame=None) -> Bill:
         frame = frame if frame is not None else capture.screenshot()
         bill = read_bill(frame, self.calibration, self.settings, self.party_codes)
+        bill.request_id = uuid.uuid4().hex
+        if self.known_codes is None and self.online:
+            self.known_codes = {c: "" for c in self.kaarya.party_codes()}
+        check_known_code(bill, self.known_codes or {})
         self.stats.captured += 1
         return bill
 
-    # ── Connection ───────────────────────────────────────────────────────
-
-    def try_reconnect(self) -> bool:
-        """Reconnect to Google Sheets without ever opening a browser. True if now online."""
-        if self.dry_run:
-            return False
-        if self.sheet and self.sheet.connected:
-            return True
-        try:
-            if self.sheet is None:
-                self.sheet = SheetClient(self.settings)
-            self.sheet.connect(interactive=False)
-            return self.sheet.connected
-        except Exception:
-            return False
-
-    # ── Duplicates ───────────────────────────────────────────────────────
-
-    def find_duplicates(self, invoice: str, snapshot=None) -> list[str]:
-        """Human-readable list of places this invoice already exists."""
-        found = []
-        if invoice in self.session_invoices:
-            found.append(f"already captured this session ({self.session_invoices[invoice]})")
-        if self.queue.find_invoice(invoice):
-            found.append("waiting in the upload queue")
-        if self.sheet and self.sheet.connected:
-            try:
-                snap = snapshot or self.sheet.snapshot()
-                for row, code, net in snap.duplicates(invoice):
-                    found.append(f"sheet row {row} ({code}, {net})")
-            except Exception as e:
-                found.append(f"(could not check the sheet: {e})")
-        # De-duplicate the session entry vs. the sheet row it produced
-        return list(dict.fromkeys(found))
+    def bill_no(self, inv_no: str) -> str:
+        """The bill number as Kaarya keeps it (81678)."""
+        return kaarya_bill_no(inv_no, self.settings.invoice_prefix, self.settings.send_invoice_prefix)
 
     # ── Saving ───────────────────────────────────────────────────────────
 
-    def save(self, bill: Bill, duplicate_of: Optional[list] = None) -> SaveResult:
-        values = bill.values()
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    @property
+    def online(self) -> bool:
+        return bool(self.kaarya and self.kaarya.signed_in)
 
-        if self.dry_run:
-            result = SaveResult("dry_run", "Test mode — not written to the sheet")
-        elif not (self.sheet and self.sheet.connected):
-            self.queue.add(values, timestamp, "Not connected to Google Sheets", bool(duplicate_of))
-            result = SaveResult("queued", "Not connected — saved locally, will upload later")
+    def save(self, bill: Bill, urgent: bool = False) -> SaveResult:
+        """
+        Send one checked bill to Kaarya.
+
+        A bill that is already in Kaarya is NOT sent: Kaarya would only add it to its Duplicates list.
+        When Kaarya can't be reached, the bill waits on this PC and is sent later.
+        """
+        number = self.bill_no(bill.inv_no)
+        if number in self.taken:
+            result = SaveResult("duplicate", f"Bill {number} was already captured: {self.taken[number]}")
+        elif self.queue.find_invoice(bill.inv_no):
+            result = SaveResult("duplicate", f"Bill {number} is already waiting on this PC to be sent.")
+        elif self.practice:
+            result = SaveResult("practice", "Practice: nothing was sent to Kaarya")
         else:
-            try:
-                row = self.sheet.write_bill(values, timestamp)
-                result = SaveResult("written", f"Saved to sheet row {row}", row)
-                self.last_written = (row, bill.inv_no)
-                if duplicate_of:
-                    dup_rows = [r for r, _, _ in self.sheet.snapshot().duplicates(bill.inv_no)]
-                    try:
-                        self.sheet.highlight(sorted(set(dup_rows + [row])))
-                    except Exception:
-                        pass
-            except Exception as e:
-                self.queue.add(values, timestamp, f"Write failed: {e}", bool(duplicate_of))
-                result = SaveResult("queued", f"Upload failed ({e}) — saved locally, will retry")
+            result = self._send(bill, number, urgent)
 
-        if result.status == "written":
-            self.stats.written += 1
+        if result.status == "saved":
+            self.stats.saved += 1
         elif result.status == "queued":
             self.stats.queued += 1
-        if duplicate_of:
-            self.stats.duplicates += 1
-        self.session_invoices[bill.inv_no] = result.message
-        self._log(bill, "saved", result, duplicate_of)
+        if result.done:
+            self.taken[number] = result.message
+        self._log(bill, result.status, result, urgent=urgent)
         return result
+
+    def _send(self, bill: Bill, number: str, urgent: bool) -> SaveResult:
+        try:
+            if not self.kaarya:
+                raise Unreachable("Kaarya isn't set up on this PC.")
+            if not self.kaarya.signed_in:
+                raise NotSignedIn("Sign in to Kaarya first.")
+            existing = self.kaarya.find_bill(number)
+            if existing:
+                same = existing.get("party_code") == bill.code and same_amount(existing.get("amount"), bill.net)
+                hint = ("It's the same bill. Did you click Next in RPV?" if same else
+                        "The details are DIFFERENT, so check the bill number.")
+                return SaveResult("duplicate", f"Bill {number} is already in Kaarya: {describe_existing(existing)}. {hint}")
+            entry = self.kaarya.add_bill(number, bill.code, bill.net, urgent, bill.request_id)
+            self.last_saved = entry
+            if self.known_codes is not None:
+                self.known_codes[bill.code] = ""  # confirmed by the clerk: not "new" any more
+            return SaveResult("saved", f"Saved in Kaarya (SI No {entry.get('day_seq', '?')})", entry.get("day_seq"))
+        except NotSignedIn as e:
+            return SaveResult("signin", str(e))
+        except Duplicate as e:  # someone else entered it a moment ago
+            return SaveResult("duplicate", str(e))
+        except Refused as e:
+            return SaveResult("refused", str(e))
+        except Unreachable as e:
+            self.queue.add(bill.values(), bill.request_id, self.username, urgent, str(e))
+            return SaveResult("queued", f"{e} The bill is kept on this PC and will be sent later.")
+        except KaaryaError as e:
+            return SaveResult("refused", str(e))
+
+    def correct_last(self, values: dict, urgent: bool) -> SaveResult:
+        """Change the bill saved last, in Kaarya."""
+        if not (self.last_saved and self.kaarya):
+            return SaveResult("refused", "There is no bill to correct yet.")
+        old = self.last_saved
+        number = self.bill_no(values["inv_no"])
+        try:
+            entry = self.kaarya.correct_bill(old["id"], number, values["code"], values["net"], urgent)
+        except NotSignedIn as e:
+            return SaveResult("signin", str(e))
+        except KaaryaError as e:
+            return SaveResult("refused", str(e))
+        self.last_saved = entry
+        self.taken.pop(str(old.get("bill_no")), None)
+        self.taken[number] = "corrected"
+        self.stats.corrected += 1
+        self._record(action="corrected", before={k: old.get(k) for k in ("bill_no", "party_code", "amount")},
+                     after={k: entry.get(k) for k in ("bill_no", "party_code", "amount")}, user=self.username)
+        return SaveResult("saved", f"Bill {number} corrected in Kaarya", entry.get("day_seq"))
 
     def skip(self, bill: Bill, reason: str = "skipped by clerk") -> None:
         self.stats.skipped += 1
-        self._log(bill, "skipped", None, None, reason=reason)
+        self._log(bill, "skipped", None, reason=reason)
 
-    def _log(self, bill: Bill, action: str, result: Optional[SaveResult], duplicate_of, reason: str = "") -> None:
+    # ── Records on this PC ───────────────────────────────────────────────
+
+    def _record(self, **entry) -> None:
+        try:
+            self.audit.record(**entry)
+        except Exception as e:  # logging must never stop the clerk
+            print(f"Warning: could not write the log: {e}")
+
+    def _log(self, bill: Bill, action: str, result: Optional[SaveResult], reason: str = "", urgent: bool = False) -> None:
         try:
             images = self.audit.save_images(bill.images)
-            self.audit.record(
-                action=action,
-                reason=reason,
-                values=bill.values(),
-                raw_ocr=bill.raw,
-                confidence={k: round(v, 1) for k, v in bill.confidence.items()},
-                issues=bill.issues,
-                notes=bill.notes,
-                user_modified=bill.user_modified,
-                duplicate_of=duplicate_of or [],
-                status=result.status if result else "",
-                row=result.row if result else None,
-                images=images,
-                dry_run=self.dry_run,
-            )
-        except Exception as e:  # logging must never stop the clerk
-            print(f"Warning: could not write audit log: {e}")
+        except Exception:
+            images = {}
+        self._record(action=action, reason=reason, user=self.username, values=bill.values(), raw_ocr=bill.raw,
+                     confidence={k: round(v, 1) for k, v in bill.confidence.items()}, issues=bill.issues,
+                     notes=bill.notes, changed_by_clerk=bill.user_modified, urgent=urgent,
+                     message=result.message if result else "", images=images, practice=self.practice)
 
-    # ── PDF import ───────────────────────────────────────────────────────
+    # ── Waiting bills ────────────────────────────────────────────────────
 
-    def check_import(self, pdf_bills: list) -> list[dict]:
-        """
-        Decide what to do with each bill from a PDF.
-        Returns [{"pdf": PdfBill, "status": "ready" | "problem" | "duplicate", "detail": str}].
-        """
-        snap = None
-        if self.sheet and self.sheet.connected:
-            try:
-                snap = self.sheet.snapshot()
-            except Exception:
-                snap = None
-        out = []
-        for pb in pdf_bills:
-            if not pb.ok:
-                out.append({"pdf": pb, "status": "problem", "detail": "; ".join(pb.problems)})
-                continue
-            dups = [d for d in self.find_duplicates(pb.bill.inv_no, snap) if not d.startswith("(could not")]
-            if dups:
-                out.append({"pdf": pb, "status": "duplicate", "detail": "already recorded: " + "; ".join(dups)})
-            else:
-                out.append({"pdf": pb, "status": "ready", "detail": "checks passed"})
-        return out
-
-    def save_import(self, items: list[dict], progress=None) -> list[SaveResult]:
-        """Save every item whose status is "ready". `progress(i, n)` is called after each."""
-        ready = [it for it in items if it["status"] == "ready"]
-        results = []
-        for i, it in enumerate(ready, 1):
-            bill = it["pdf"].bill
-            bill.issues = []  # all checks passed; the list held nothing blocking
-            res = self.save(bill)
-            it["status"] = "saved" if res.status in ("written", "dry_run") else "queued"
-            it["detail"] = res.message
-            results.append(res)
-            if progress:
-                progress(i, len(ready))
-        for it in items:
-            if it["status"] in ("problem", "duplicate"):
-                self.skip(it["pdf"].bill, reason=f"PDF import: {it['detail']}")
-        return results
-
-    # ── Undo / retry ─────────────────────────────────────────────────────
-
-    def undo_last(self) -> str:
-        if not self.last_written:
-            return "Nothing to undo."
-        row, invoice = self.last_written
-        self.sheet.undo(row, invoice)
-        self.last_written = None
-        self.session_invoices.pop(invoice, None)
-        self.stats.written -= 1
-        self.audit.record(action="undo", row=row, invoice=invoice)
-        return f"Removed {invoice} from row {row}."
-
-    def retry_pending(self) -> tuple[int, int, list[str]]:
-        """Upload queued bills. Returns (uploaded, still waiting, messages)."""
+    def send_waiting(self) -> tuple[int, int, list[str]]:
+        """Send bills kept on this PC. Returns (sent, still waiting, messages)."""
         items = self.queue.load()
         if not items:
             return 0, 0, []
-        if not (self.sheet and self.sheet.connected):
-            return 0, len(items), ["Not connected to Google Sheets."]
-        done, msgs = 0, []
+        if not self.online:
+            return 0, len(items), ["Sign in to Kaarya first."]
+        sent, msgs = 0, []
+        me = self.kaarya.username
         for it in items:
-            bill = it["bill"]
+            b = it["bill"]
+            number = self.bill_no(b["inv_no"])
+            owner = it.get("username") or me
+            if owner != me:  # Kaarya records who entered a bill, so only that person may send it
+                msgs.append(f"{number}: waiting until {owner} signs in")
+                continue
             try:
-                dups = self.sheet.snapshot().duplicates(bill["inv_no"])
-                if any(code == bill["code"] and _same_amount(net, bill["net"]) for _, code, net in dups):
+                existing = self.kaarya.find_bill(number)
+                if existing and existing.get("party_code") == b["code"] and same_amount(existing.get("amount"), b["net"]):
                     self.queue.remove(it["id"])
-                    msgs.append(f"{bill['inv_no']}: already in the sheet — removed from queue")
-                    done += 1
+                    msgs.append(f"{number}: already in Kaarya")
+                    sent += 1
                     continue
-                if dups and not it.get("allow_duplicate"):
-                    self.queue.update_reason(it["id"], "Same invoice with different values is in the sheet — check by hand")
-                    msgs.append(f"{bill['inv_no']}: different entry already in sheet, left in queue")
-                    continue
-                row = self.sheet.write_bill(bill, it["timestamp"])
+                if existing:
+                    raise Refused(f"already in Kaarya with other details ({describe_existing(existing)})")
+                entry = self.kaarya.add_bill(number, b["code"], b["net"], it.get("urgent", False), it["id"])
                 self.queue.remove(it["id"])
-                self.audit.record(action="uploaded_from_queue", values=bill, row=row)
-                msgs.append(f"{bill['inv_no']}: uploaded to row {row}")
-                done += 1
-            except Exception as e:
-                self.queue.update_reason(it["id"], f"Retry failed: {e}")
-                msgs.append(f"{bill['inv_no']}: still failing ({e})")
-        return done, len(self.queue), msgs
+                self._record(action="sent_later", values=b, user=me, captured_at=it.get("captured_at"))
+                msgs.append(f"{number}: saved (SI No {entry.get('day_seq', '?')})")
+                sent += 1
+            except (Unreachable, NotSignedIn) as e:  # no point in trying the others now
+                self.queue.update_reason(it["id"], str(e))
+                msgs.append(f"{number}: {e}")
+                break
+            except KaaryaError as e:
+                self.queue.update_reason(it["id"], str(e))
+                msgs.append(f"{number}: NOT saved: {e}")
+        return sent, len(self.queue), msgs
+
+    def discard_waiting(self, item_id: str) -> None:
+        """Take a waiting bill off this PC (the clerk entered it by hand, or it was wrong)."""
+        for it in self.queue.load():
+            if it["id"] == item_id:
+                self._record(action="waiting_bill_removed", values=it["bill"], user=self.username, reason=it.get("reason", ""))
+        self.queue.remove(item_id)

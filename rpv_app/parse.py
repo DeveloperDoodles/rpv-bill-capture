@@ -44,9 +44,13 @@ def _strip_label(text: str, label_pattern: str) -> str:
 def parse_code(text: str, party_codes: Optional[dict] = None) -> FieldResult:
     r = FieldResult(raw=text)
     value = _strip_label(text.strip(), r"code")
-    bracket = re.search(r"\(([A-Za-z0-9 ]{1,12})\)?\s*$", value)
-    if bracket:  # new RPV layout: "PARTY NAME(AP37)"
-        value = bracket.group(1)
+    # "PARTY NAME(AP37)": the code is in the last pair of brackets, whatever was read after it.
+    pairs = re.findall(r"[(\[{]\s*([A-Za-z0-9 ]{1,12}?)\s*[)\]}]", value)
+    cut = re.search(r"\(([A-Za-z0-9 ]{1,12})\s*$", value)  # the closing bracket was missed
+    if pairs:
+        value = pairs[-1]
+    elif cut:
+        value = cut.group(1)
     value = re.sub(r"[^A-Za-z0-9]", "", value).upper()
     r.value = value
 
@@ -244,3 +248,20 @@ def words_to_number(text: str) -> Optional[int]:
             return None
         seen_any = True
     return total + current if seen_any else None
+
+
+# ─── Party name and page number ──────────────────────────────────────────────
+
+def parse_party_name(text: str) -> str:
+    """'SOME PHARMA(AP37)' → 'SOME PHARMA'. Shown to the clerk only; it isn't sent anywhere."""
+    m = re.match(r"^\s*([^()]+?)\s*\(", text or "")
+    return m.group(1).strip() if m else ""
+
+
+def parse_page(text: str) -> Optional[tuple]:
+    """'PageNo: 1 / 2.' → (1, 2). None when it can't be read for certain."""
+    m = re.search(r"(\d{1,3})\s*/\s*(\d{1,3})", text or "")
+    if not m:
+        return None
+    page, pages = int(m.group(1)), int(m.group(2))
+    return (page, pages) if 1 <= page <= pages else None

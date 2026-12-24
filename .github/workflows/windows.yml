@@ -1,0 +1,107 @@
+# Runs the program and its one-click installers on real Windows computers.
+# (GitHub has no Windows 7. Python 3.8 is the version Windows 7 uses, so at least that is covered.)
+name: Windows
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TESS: https://github.com/UB-Mannheim/tesseract/releases/download/v5.4.0.20240606/tesseract-ocr-w64-setup-5.4.0.20240606.exe
+
+jobs:
+  tests:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: "3.8", arch: x86}
+          - {python: "3.8", arch: x64}
+          - {python: "3.12", arch: x64}
+    name: Tests, Python ${{ matrix.python }} ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "${{ matrix.python }}", architecture: "${{ matrix.arch }}"}
+      - name: Tesseract
+        shell: cmd
+        run: |
+          curl.exe -fsSL --retry 3 -o tess.exe %TESS%
+          tess.exe /S
+          "C:\Program Files\Tesseract-OCR\tesseract.exe" --version
+      - name: Packages, from the wheels folder only
+        run: python -m pip install --no-index --find-links wheels -r requirements.txt
+      - name: Tests
+        run: python -m unittest discover -s tests -t . -v
+
+  install:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {folder: 4-windows-10-and-11, python: "", tess: ""}
+          - {folder: 3-windows-7-sp1-64bit, python: python-3.8.10-amd64.exe, tess: tesseract-ocr-w64-setup-5.4.0.20240606.exe}
+          - {folder: 2-windows-7-sp1-32bit, python: python-3.8.10.exe, tess: tesseract-ocr-w32-setup-5.3.0.20221214.exe}
+    name: Install ${{ matrix.folder }}
+    env:
+      RPV_TEST_FOLDER: ${{ matrix.folder }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: What CHECK-MY-WINDOWS says
+        shell: cmd
+        run: call install\CHECK-MY-WINDOWS.bat /quiet
+      - name: Without the downloads, it must say what is missing
+        if: matrix.python != ''
+        shell: cmd
+        run: |
+          call "install\${{ matrix.folder }}\INSTALL.bat" /quiet > out.txt
+          type out.txt
+          findstr /C:"Not downloaded yet: ${{ matrix.python }}" out.txt
+      - name: A damaged download must be noticed
+        if: matrix.python != ''
+        shell: cmd
+        run: |
+          echo broken> "%USERPROFILE%\Downloads\${{ matrix.python }}"
+          call "install\${{ matrix.folder }}\INSTALL.bat" /quiet > out.txt
+          type out.txt
+          findstr /C:"is damaged" out.txt
+          del "%USERPROFILE%\Downloads\${{ matrix.python }}"
+      - name: Click the download buttons
+        if: matrix.python != ''
+        shell: python
+        run: |
+          import html, os, re, urllib.request
+          page = open(r"install\${{ matrix.folder }}\START-HERE.html", encoding="utf-8").read()
+          for url in map(html.unescape, re.findall(r'class="get" href="([^"]+)"', page)):
+              name = url.split("/")[-1]
+              if "mozilla" in url or name.endswith(".msu"):
+                  continue  # not needed on this Windows
+              print("downloading", url, flush=True)
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 6.1)"})
+              with urllib.request.urlopen(req, timeout=300) as r, open(os.path.join(os.environ["USERPROFILE"], "Downloads", name), "wb") as f:
+                  f.write(r.read())
+      - name: INSTALL.bat
+        shell: cmd
+        run: call "install\${{ matrix.folder }}\INSTALL.bat" /quiet
+      - name: A second time must change nothing and work too
+        shell: cmd
+        run: call "install\${{ matrix.folder }}\INSTALL.bat" /quiet
+      - name: The installed program reads bills and sends them
+        shell: cmd
+        run: |
+          venv\Scripts\python.exe -c "import sys,struct; print(sys.version, struct.calcsize('P')*8, 'bit')"
+          venv\Scripts\python.exe -m unittest tests.test_ui_flow tests.test_kaarya_session -v
+      - name: The Desktop shortcut and the menu
+        shell: cmd
+        run: |
+          type "%USERPROFILE%\Desktop\RPV Bill Capture.bat"
+          echo 7| call "%USERPROFILE%\Desktop\RPV Bill Capture.bat"
+      - name: Health check
+        shell: cmd
+        run: |
+          venv\Scripts\python.exe -m rpv_app --doctor
+          exit /b 0

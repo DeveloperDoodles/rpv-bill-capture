@@ -89,20 +89,5 @@ class TestProblemFields(unittest.TestCase):
         self.assertEqual(b.problem_fields, {"net", "inv_no"})
 
 
-class TestReconnect(unittest.TestCase):
-    def test_dry_run_and_no_login_never_open_browser(self):
-        from rpv_app.session import Session
-        from rpv_app.store import AuditLog, PendingQueue
-        d = tempfile.mkdtemp()
-        st = Settings()
-        st.spreadsheet_id = "x" * 30
-        st.oauth_token_file = os.path.join(d, "no_token.json")
-        st.oauth_client_file = os.path.join(d, "no_client.json")
-        s = Session(st, {}, dry_run=True, audit=AuditLog(d), queue=PendingQueue(d + "/q.jsonl"))
-        self.assertFalse(s.try_reconnect())
-        s.dry_run = False
-        self.assertFalse(s.try_reconnect())  # no token → gives up quietly, no browser
-
-
 if __name__ == "__main__":
     unittest.main()

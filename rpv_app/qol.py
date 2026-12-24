@@ -122,6 +122,18 @@ def beep(kind: str, enabled: bool = True, tk_root=None) -> None:
         pass
 
 
+# ─── Pictures ────────────────────────────────────────────────────────────────
+
+def tk_image(img, master=None):
+    """A Pillow image for a Tk window, through Tk's own PNG support (no Pillow/Tk add-on needed)."""
+    import base64
+    import io
+    import tkinter as tk
+    buf = io.BytesIO()
+    img.save(buf, "PNG", compress_level=1)
+    return tk.PhotoImage(master=master, data=base64.b64encode(buf.getvalue()))
+
+
 # ─── Window position ─────────────────────────────────────────────────────────
 
 def load_ui_state(path: str = UI_STATE_FILE) -> dict:
@@ -247,6 +259,26 @@ def open_folder(path: str) -> None:
         subprocess.Popen(["xdg-open", path])
 
 
-def open_sheet(spreadsheet_id: str) -> None:
-    if spreadsheet_id:
-        webbrowser.open(f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit")
+def open_web(url: str) -> None:
+    if url:
+        webbrowser.open(url)
+
+
+# ─── Clicking RPV's Next button ──────────────────────────────────────────────
+
+def click_at(x: int, y: int) -> None:
+    """Click at a screen position, then put the mouse back where it was. Windows only."""
+    if not IS_WINDOWS:
+        raise RuntimeError("Clicking Next works on Windows only")
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    old = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(old))
+    user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.05)
+    user32.mouse_event(0x0002, 0, 0, 0, 0)  # left button down
+    time.sleep(0.05)
+    user32.mouse_event(0x0004, 0, 0, 0, 0)  # left button up
+    time.sleep(0.05)
+    user32.SetCursorPos(old.x, old.y)

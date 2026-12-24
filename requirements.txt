@@ -1,5 +1,4 @@
+# Also in the wheels folder, so that a PC needs no internet to install them.
+Pillow>=10.4,<12
 pytesseract>=0.3.10,<0.4
-Pillow>=10.0
-gspread>=6.0,<7
-google-auth>=2.22
-google-auth-oauthlib>=1.0
+packaging>=21.3

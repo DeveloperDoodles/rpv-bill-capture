@@ -1,4 +1,4 @@
-"""Tkinter windows: the small always-on-top capture window and the review dialog."""
+"""Tkinter windows: sign in, capture, check each bill, and the bills waiting to be sent."""
 
 from __future__ import annotations
 
@@ -7,163 +7,295 @@ import tkinter as tk
 from tkinter import messagebox
 from typing import Optional
 
-from PIL import ImageTk
-
 from . import qol
 from .bill import Bill, revalidate
 from .capture import ScreenChanged
-from .session import Session
+from .kaarya import KaaryaError
+from .session import SaveResult, Session
 
 GREEN, RED, ORANGE, BLUE, GREY = "#2e7d32", "#c62828", "#e65100", "#0052cc", "#555"
+FIELD_ROWS = (("inv_no", "Bill No"), ("code", "Party Code"), ("net", "Amount"))
 
 
-class ReviewDialog:
-    """Shows the crop next to editable values. Returns the bill, or None if skipped."""
+def _place_near(win: tk.Toplevel, parent: tk.Misc) -> None:
+    """Open beside the parent, but always fully on the screen."""
+    win.update_idletasks()
+    w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    x = min(max(parent.winfo_rootx() - 60, 0), max(win.winfo_screenwidth() - w - 10, 0))
+    y = min(max(parent.winfo_rooty() - 20, 0), max(win.winfo_screenheight() - h - 60, 0))
+    win.geometry(f"+{x}+{y}")
 
-    def __init__(self, parent: tk.Tk, bill: Bill, session: Session):
-        self.bill, self.session, self.result = bill, session, None
+
+class LoginDialog:
+    """Sign in with the clerk's own Kaarya account. `ok` is True once signed in."""
+
+    def __init__(self, parent: tk.Misc, session: Session, message: str = ""):
+        self.s, self.ok = session, False
         self.win = w = tk.Toplevel(parent)
-        w.title("Please check this bill")
+        w.title("Sign in to Kaarya")
         w.attributes("-topmost", True)
         w.resizable(False, False)
-
-        tk.Label(w, text="Please check this bill against the screen",
-                 font=("Arial", 12, "bold"), fg=RED).pack(pady=(10, 4), padx=12)
-
-        self._photos = []
-        for name, img in bill.images.items():
-            scale = min(1.0, 520 / max(img.width, 1), 160 / max(img.height, 1))
-            shown = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
-            photo = ImageTk.PhotoImage(shown)
-            self._photos.append(photo)
-            tk.Label(w, image=photo, relief="solid", bd=1).pack(padx=12, pady=2)
-
-        if bill.issues:
-            tk.Label(w, text="\n".join("• " + i for i in bill.issues), justify="left",
-                     fg=RED, font=("Arial", 9), wraplength=520).pack(padx=12, pady=4, anchor="w")
-
+        tk.Label(w, text="Sign in to Kaarya", font=("Arial", 13, "bold")).pack(padx=20, pady=(14, 2))
+        tk.Label(w, text="Use your own Kaarya username and password.\nThe bills you save will show your name.",
+                 fg=GREY, font=("Arial", 9)).pack(padx=20)
         form = tk.Frame(w)
-        form.pack(padx=12, pady=6)
-        self.vars = {}
-        entries = []
-        for r, (key, label) in enumerate((("code", "Party code"), ("net", "Net amount"),
-                                          ("inv_no", "Invoice no."))):
-            tk.Label(form, text=label + ":", font=("Arial", 11)).grid(row=r, column=0, sticky="e", padx=4, pady=3)
-            var = tk.StringVar(value=getattr(bill, key))
-            problem = key in bill.problem_fields
-            entry = tk.Entry(form, textvariable=var, font=("Consolas", 13), width=18,
-                             bg="#ffe0e0" if problem else "white")
-            entry.grid(row=r, column=1, pady=3)
-            if problem:
-                tk.Label(form, text="← check", fg=RED, font=("Arial", 9, "bold")).grid(row=r, column=2, padx=4)
-            self.vars[key] = var
-            entries.append((problem, entry))
-        # Put the cursor in the first field that needs checking.
-        first = next((e for p, e in entries if p), entries[0][1])
-        first.focus_set()
-        first.select_range(0, "end")
-
-        self.error = tk.Label(w, text="", fg=RED, font=("Arial", 9, "bold"), wraplength=520)
-        self.error.pack()
-
-        btns = tk.Frame(w)
-        btns.pack(pady=10)
-        tk.Button(btns, text="Save  (Enter)", width=14, font=("Arial", 10, "bold"),
-                  bg="#4CAF50", command=self.on_save).pack(side="left", padx=6)
-        tk.Button(btns, text="Skip  (Esc)", width=12, command=self.on_skip).pack(side="left", padx=6)
-        w.bind("<Return>", lambda e: self.on_save())
-        w.bind("<Escape>", lambda e: self.on_skip())
-        w.protocol("WM_DELETE_WINDOW", self.on_skip)
-
-        w.update_idletasks()
-        x = parent.winfo_rootx() + 30
-        y = parent.winfo_rooty() + 30
-        w.geometry(f"+{x}+{y}")
+        form.pack(padx=20, pady=10)
+        self.user = tk.StringVar(value=session.username or qol.load_ui_state().get("username", ""))
+        self.pw = tk.StringVar()
+        for r, (label, var, show) in enumerate((("Username", self.user, ""), ("Password", self.pw, "*"))):
+            tk.Label(form, text=label + ":", font=("Arial", 11)).grid(row=r, column=0, sticky="e", padx=4, pady=4)
+            e = tk.Entry(form, textvariable=var, show=show, font=("Arial", 12), width=20)
+            e.grid(row=r, column=1, pady=4)
+            if (r == 0 and not self.user.get()) or (r == 1 and self.user.get()):
+                e.focus_set()
+        self.error = tk.Label(w, text=message, fg=RED, font=("Arial", 9, "bold"), wraplength=320)
+        self.error.pack(padx=20)
+        row = tk.Frame(w)
+        row.pack(pady=(6, 14))
+        self.btn = tk.Button(row, text="Sign in", width=12, font=("Arial", 11, "bold"), bg="#4CAF50", command=self.submit)
+        self.btn.pack(side="left", padx=5)
+        tk.Button(row, text="Cancel", width=10, command=w.destroy).pack(side="left", padx=5)
+        w.bind("<Return>", lambda e: self.submit())
+        w.bind("<Escape>", lambda e: w.destroy())
+        _place_near(w, parent)
         w.grab_set()
         parent.wait_window(w)
 
-    def on_save(self):
-        typed = {k: v.get() for k, v in self.vars.items()}
-        clean, blocking = revalidate(typed, self.session.settings, self.session.party_codes)
-        if blocking:
-            self.error.config(text="Can't save yet: " + "; ".join(blocking))
+    def submit(self):
+        self.btn.config(state="disabled")
+        self.error.config(text="Signing in…", fg=BLUE)
+        self.win.update_idletasks()
+        try:
+            self.s.kaarya.sign_in(self.user.get(), self.pw.get())
+        except KaaryaError as e:
+            self.pw.set("")
+            self.error.config(text=str(e), fg=RED)
+            self.btn.config(state="normal")
             return
-        changed = any(clean[k] != getattr(self.bill, k) for k in ("code", "net", "inv_no"))
-        for k in ("code", "net", "inv_no", "name"):
-            setattr(self.bill, k, clean[k] or getattr(self.bill, k))
-        self.bill.user_modified = changed
-        self.session.stats.reviewed += 1
-        self.result = self.bill
+        self.s.username = self.s.kaarya.username
+        qol.save_ui_state({"username": self.s.username})  # the name only, never the password
+        self.ok = True
         self.win.destroy()
 
-    def on_skip(self):
-        self.result = None
-        self.win.destroy()
+
+class CheckDialog:
+    """
+    Shows what was read next to a picture of it. The clerk checks EVERY bill here, corrects it if
+    needed, and saves. The window stays open until the bill is saved or skipped, so a refused bill
+    can be corrected on the spot.
+    """
+
+    def __init__(self, parent: tk.Misc, bill: Bill, session: Session, on_save, title: str = "Check this bill",
+                 urgent: bool = False):
+        self.bill, self.s, self.on_save_cb = bill, session, on_save
+        self.result: Optional[SaveResult] = None  # stays None when skipped
+        self.win = w = tk.Toplevel(parent)
+        w.title(title)
+        w.attributes("-topmost", True)
+        w.resizable(False, False)
+
+        doubtful = bool(bill.issues)
+        tk.Label(w, text="CHECK the fields marked red" if doubtful else "Read clearly. Check it and press Enter",
+                 font=("Arial", 13, "bold"), fg=RED if doubtful else GREEN).pack(pady=(10, 4), padx=12)
+
+        form = tk.Frame(w)
+        form.pack(padx=12, pady=4)
+        self.vars, self._photos, entries = {}, [], []
+        values = {"inv_no": session.bill_no(bill.inv_no), "code": bill.code, "net": bill.net}
+        for r, (key, label) in enumerate(FIELD_ROWS):
+            problem = key in bill.problem_fields
+            tk.Label(form, text=label, font=("Arial", 12, "bold")).grid(row=r * 2, column=0, sticky="e", padx=6)
+            var = tk.StringVar(value=values[key])
+            entry = tk.Entry(form, textvariable=var, font=("Consolas", 17, "bold"), width=15,
+                             bg="#ffd6d6" if problem else "white")
+            entry.grid(row=r * 2, column=1, pady=(8, 0), sticky="w")
+            tk.Label(form, text="check" if problem else "", fg=RED, font=("Arial", 10, "bold"), width=6).grid(
+                row=r * 2, column=2, sticky="w")
+            img = bill.images.get(key)
+            if img is not None:
+                photo = qol.tk_image(self._fit(img), w)
+                self._photos.append(photo)
+                tk.Label(form, image=photo, relief="solid", bd=1).grid(row=r * 2 + 1, column=1, columnspan=2,
+                                                                       sticky="w", pady=(2, 4))
+            self.vars[key] = var
+            entries.append((problem, entry))
+        if bill.name:
+            tk.Label(w, text=bill.name, fg=GREY, font=("Arial", 10)).pack()
+
+        self.urgent = tk.BooleanVar(value=urgent)
+        tk.Checkbutton(w, text="URGENT (first in line at Rack 1)", variable=self.urgent, fg=RED,
+                       font=("Arial", 10, "bold")).pack()
+        self.msg = tk.Label(w, text="\n".join("• " + i for i in bill.issues), justify="left", fg=RED,
+                            font=("Arial", 10), wraplength=460)
+        self.msg.pack(padx=12, pady=4)
+
+        btns = tk.Frame(w)
+        btns.pack(pady=(2, 12))
+        self.save_btn = tk.Button(btns, text="Save  (Enter)", width=16, font=("Arial", 12, "bold"), bg="#4CAF50",
+                                  command=self.on_save)
+        self.save_btn.pack(side="left", padx=6)
+        tk.Button(btns, text="Don't save  (Esc)", width=16, command=w.destroy).pack(side="left", padx=6)
+        w.bind("<Return>", lambda e: self.on_save())
+        w.bind("<Escape>", lambda e: w.destroy())
+
+        # The cursor starts in the first field that needs checking; otherwise Enter saves straight away.
+        first = next((e for p, e in entries if p), entries[0][1])
+        first.focus_set()
+        first.select_range(0, "end")
+        _place_near(w, parent)
+        w.lift()
+        w.focus_force()
+        first.focus_set()
+        w.grab_set()
+        parent.wait_window(w)
+
+    @staticmethod
+    def _fit(img, max_w: int = 440, max_h: int = 60):
+        """Enlarge small crops (RPV is zoomed out) so that the clerk can compare them easily."""
+        scale = min(3.0, max_w / max(img.width, 1), max_h / max(img.height, 1))
+        return img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
+
+    def on_save(self):
+        typed = {k: v.get() for k, v in self.vars.items()}
+        clean, blocking = revalidate(typed, self.s.settings, self.s.party_codes)
+        if blocking:
+            self.msg.config(text="Can't save yet: " + "; ".join(blocking), fg=RED)
+            return
+        b = self.bill
+        if any(clean[k] != getattr(b, k) for k in ("code", "net", "inv_no")):
+            b.user_modified = True
+        for k in ("code", "net", "inv_no"):
+            setattr(b, k, clean[k])
+        self.save_btn.config(state="disabled")
+        self.msg.config(text="Saving…", fg=BLUE)
+        self.win.update_idletasks()
+        res = self.on_save_cb(b, self.urgent.get())
+        if res.status == "signin":
+            if LoginDialog(self.win, self.s, res.message).ok:
+                self.win.grab_set()
+                res = self.on_save_cb(b, self.urgent.get())
+        if res.done:
+            self.result = res
+            self.win.destroy()
+            return
+        qol.beep("error", self.s.settings.sounds, self.win)
+        self.win.grab_set()
+        self.msg.config(text=res.message, fg=RED)
+        self.save_btn.config(state="normal")
+
+
+class WaitingDialog:
+    """The bills kept on this PC because Kaarya couldn't be reached, and why."""
+
+    def __init__(self, parent: tk.Misc, session: Session):
+        self.s = session
+        self.win = w = tk.Toplevel(parent)
+        w.title("Bills waiting to be sent")
+        w.attributes("-topmost", True)
+        tk.Label(w, text="These bills are only on this PC until they are sent to Kaarya.",
+                 font=("Arial", 10, "bold")).pack(padx=12, pady=(12, 4))
+        self.box = tk.Listbox(w, width=88, height=10, font=("Consolas", 9))
+        self.box.pack(padx=12)
+        self.info = tk.Label(w, text="", fg=BLUE, font=("Arial", 9), wraplength=600, justify="left")
+        self.info.pack(padx=12, pady=4)
+        row = tk.Frame(w)
+        row.pack(pady=(2, 12))
+        tk.Button(row, text="Send now", width=14, font=("Arial", 10, "bold"), bg="#4CAF50", command=self.send).pack(side="left", padx=5)
+        tk.Button(row, text="Remove selected", width=16, command=self.remove).pack(side="left", padx=5)
+        tk.Button(row, text="Close", width=10, command=w.destroy).pack(side="left", padx=5)
+        self.refresh()
+        _place_near(w, parent)
+        w.grab_set()
+        parent.wait_window(w)
+
+    def refresh(self):
+        self.items = self.s.queue.load()
+        self.box.delete(0, "end")
+        for it in self.items:
+            b = it["bill"]
+            self.box.insert("end", f"{self.s.bill_no(b['inv_no']):8s} {b['code']:8s} {b['net']:>11s}  {it.get('username', ''):12s} {it.get('reason', '')}")
+
+    def send(self):
+        self.info.config(text="Sending…")
+        self.win.update_idletasks()
+        sent, left, msgs = self.s.send_waiting()
+        self.info.config(text=f"Sent {sent}, still waiting {left}.\n" + "\n".join(msgs[:8]))
+        self.refresh()
+
+    def remove(self):
+        sel = self.box.curselection()
+        if not sel:
+            self.info.config(text="Click a bill in the list first.")
+            return
+        it = self.items[sel[0]]
+        number = self.s.bill_no(it["bill"]["inv_no"])
+        if messagebox.askyesno("Remove this bill?", f"Bill {number} will NOT be sent to Kaarya.\n\nRemove it from this PC?",
+                               default="no", icon="warning", parent=self.win):
+            self.s.discard_waiting(it["id"])
+            self.refresh()
 
 
 class CaptureWindow:
-    RECENT_MAX = 8
+    RECENT_MAX = 12
 
-    def __init__(self, session: Session, sheet_error: str = ""):
+    def __init__(self, session: Session, clicker=None):
         from . import __version__
         self.s = session
         self.busy = False
-        self.recent: list[tuple[str, str]] = []  # (text, color)
+        self.recent: list = []  # (text, colour)
+        self.click = clicker or qol.click_at
         self.root = root = tk.Tk()
         root.title(f"RPV Bill Capture {__version__}")
         root.attributes("-topmost", True)
         root.resizable(False, False)
 
-        tk.Label(root, text="RPV Bill Capture", font=("Arial", 14, "bold")).pack(pady=(12, 2))
         self.mode = tk.Label(root, font=("Arial", 9, "bold"), wraplength=360)
-        self.mode.pack()
-        self.sheet_error = tk.Label(root, text=sheet_error, fg=RED, font=("Arial", 8), wraplength=360)
-        if sheet_error:
-            self.sheet_error.pack()
-
-        self.btn = tk.Button(root, text="CAPTURE BILL", font=("Arial", 15, "bold"),
-                             bg="#4CAF50", height=2, command=self.on_capture)
-        self.btn.pack(fill="x", padx=16, pady=(10, 4))
+        self.mode.pack(pady=(10, 0), padx=10)
+        self.btn = tk.Button(root, text="CAPTURE BILL", font=("Arial", 16, "bold"), bg="#4CAF50", height=2,
+                             command=self.on_capture)
+        self.btn.pack(fill="x", padx=16, pady=(8, 4))
 
         self.hotkey = qol.GlobalHotkey(session.settings.capture_hotkey)
-        if self.hotkey.ok:
-            hint = f"Click Next in RPV, then press {session.settings.capture_hotkey} (or click Capture)."
-        else:
-            hint = "Click Next in RPV, then click Capture."
-            if self.hotkey.error and session.settings.capture_hotkey:
-                hint += f"\n(Hotkey off: {self.hotkey.error})"
+        key = session.settings.capture_hotkey
+        hint = f"Click Next in RPV, then press {key} (or click Capture)." if self.hotkey.ok else \
+            "Click Next in RPV, then click Capture."
+        if self.hotkey.error and key:
+            hint += f"\n(Shortcut key off: {self.hotkey.error})"
         tk.Label(root, text=hint, fg=GREY, font=("Arial", 9), justify="center").pack()
 
-        self.status = tk.Label(root, text="Ready.", font=("Arial", 10, "bold"), fg=BLUE,
-                               justify="center", wraplength=360)
-        self.status.pack(pady=(10, 4), padx=10)
+        # Clicking RPV's Next button for the clerk: only when it was marked during calibration.
+        self.next_at = (session.calibration or {}).get("next_button")
+        self.auto_next = tk.BooleanVar(value=bool(self.next_at and qol.load_ui_state().get("auto_next")))
+        if self.next_at:
+            tk.Checkbutton(root, text="Click Next in RPV for me after each bill", variable=self.auto_next,
+                           font=("Arial", 9), command=lambda: qol.save_ui_state({"auto_next": self.auto_next.get()})).pack()
+
+        self.status = tk.Label(root, text="Ready.", font=("Arial", 10, "bold"), fg=BLUE, justify="center", wraplength=360)
+        self.status.pack(pady=(8, 4), padx=10)
         self.counts = tk.Label(root, text="", font=("Arial", 9), fg=GREY)
         self.counts.pack()
-
-        tk.Label(root, text="Recent", font=("Arial", 8, "bold"), fg=GREY).pack(anchor="w", padx=16, pady=(8, 0))
-        self.recent_box = tk.Listbox(root, height=5, font=("Consolas", 9), activestyle="none",
-                                     selectmode="browse", highlightthickness=0)
-        self.recent_box.pack(fill="x", padx=16)
+        self.recent_box = tk.Listbox(root, height=6, font=("Consolas", 9), activestyle="none", highlightthickness=0)
+        self.recent_box.pack(fill="x", padx=16, pady=(6, 0))
 
         row = tk.Frame(root)
         row.pack(pady=(8, 2))
-        self.undo_btn = tk.Button(row, text="Undo last", command=self.on_undo, state="disabled")
-        self.undo_btn.pack(side="left", padx=4)
-        self.retry_btn = tk.Button(row, text="Upload waiting", command=self.on_retry)
-        self.retry_btn.pack(side="left", padx=4)
+        self.correct_btn = tk.Button(row, text="Correct last bill", command=self.on_correct, state="disabled")
+        self.correct_btn.pack(side="left", padx=3)
+        self.wait_btn = tk.Button(row, text="Waiting bills", command=self.on_waiting)
+        self.wait_btn.pack(side="left", padx=3)
         row2 = tk.Frame(root)
         row2.pack(pady=(2, 6))
-        tk.Button(row2, text="Open sheet", command=self.on_open_sheet,
-                  state="normal" if session.settings.spreadsheet_id else "disabled").pack(side="left", padx=4)
-        tk.Button(row2, text="Open logs", command=lambda: qol.open_folder(session.audit.folder)).pack(side="left", padx=4)
-
+        self.sign_btn = tk.Button(row2, text="Sign in", command=self.on_sign)
+        self.sign_btn.pack(side="left", padx=3)
+        tk.Button(row2, text="Open Kaarya", command=lambda: qol.open_web(session.settings.kaarya_url),
+                  state="normal" if session.settings.kaarya_url else "disabled").pack(side="left", padx=3)
+        tk.Button(row2, text="Open logs", command=lambda: qol.open_folder(session.audit.folder)).pack(side="left", padx=3)
         self.update_note = tk.Label(root, text="", fg=ORANGE, font=("Arial", 8, "bold"), wraplength=360)
-        self.update_note.pack(pady=(0, 8))
+        self.update_note.pack(pady=(0, 6))
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._restore_position()
-        self.refresh_mode()
-        self.refresh_counts()
+        self.refresh()
         self.updates = qol.UpdateChecker(session.settings.check_for_updates)
 
     # ── helpers ──────────────────────────────────────────────────────────
@@ -172,27 +304,28 @@ class CaptureWindow:
         self.status.config(text=text, fg=color)
         self.root.update_idletasks()
 
-    def refresh_mode(self):
-        if self.s.dry_run:
-            text, color = "TEST MODE — nothing is written to the sheet", ORANGE
-        elif self.s.sheet and self.s.sheet.connected:
-            text, color = f"Connected to '{self.s.sheet.title}' as {self.s.sheet.machine}", GREEN
-        else:
-            text, color = "OFFLINE — bills are kept on this PC and uploaded automatically later", RED
-        self.mode.config(text=text, fg=color)
+    def beep(self, kind: str):
+        qol.beep(kind, self.s.settings.sounds, self.root)
 
-    def refresh_counts(self):
-        st = self.s.stats
-        waiting = len(self.s.queue)
-        self.counts.config(text=f"Saved {st.written} · Skipped {st.skipped} · "
-                                f"Checked by you {st.reviewed} · Waiting to upload {waiting}")
-        online = bool(self.s.sheet and self.s.sheet.connected)
-        self.retry_btn.config(state="normal" if waiting and online else "disabled")
-        self.undo_btn.config(state="normal" if self.s.last_written else "disabled")
+    def refresh(self):
+        if self.s.practice:
+            text, color = "PRACTICE: nothing is sent to Kaarya", ORANGE
+        elif self.s.online:
+            text, color = f"Signed in to Kaarya as {self.s.kaarya.user_name}", GREEN
+        else:
+            text, color = "NOT SIGNED IN to Kaarya", RED
+        self.mode.config(text=text, fg=color)
+        self.sign_btn.config(text="Sign out" if self.s.online else "Sign in",
+                             state="disabled" if self.s.practice else "normal")
+        st, waiting = self.s.stats, len(self.s.queue)
+        self.counts.config(text=f"Saved {st.saved} · Not saved {st.skipped} · Waiting to be sent {waiting}",
+                           fg=RED if waiting else GREY)
+        self.wait_btn.config(text=f"Waiting bills ({waiting})" if waiting else "Waiting bills",
+                             state="normal" if waiting else "disabled")
+        self.correct_btn.config(state="normal" if self.s.last_saved else "disabled")
 
     def add_recent(self, text: str, color: str):
-        stamp = time.strftime("%H:%M")
-        self.recent.insert(0, (f"{stamp}  {text}", color))
+        self.recent.insert(0, (f"{time.strftime('%H:%M')}  {text}", color))
         del self.recent[self.RECENT_MAX:]
         self.recent_box.delete(0, "end")
         for i, (line, col) in enumerate(self.recent):
@@ -208,10 +341,7 @@ class CaptureWindow:
         except (KeyError, ValueError, TypeError):
             pass
 
-    def _save_position(self):
-        qol.save_ui_state({"x": self.root.winfo_x(), "y": self.root.winfo_y()})
-
-    # ── actions ──────────────────────────────────────────────────────────
+    # ── capturing ────────────────────────────────────────────────────────
 
     def on_capture(self):
         if self.busy:
@@ -219,281 +349,150 @@ class CaptureWindow:
         self.busy = True
         self.btn.config(state="disabled")
         try:
-            self._capture()
+            step = self._capture_one(advance=False)
+            while step and self.auto_next.get() and self.next_at:
+                step = self._capture_one(advance=True)
         finally:
             self.busy = False
             self.btn.config(state="normal")
-            self.refresh_counts()
+            self.refresh()
 
-    def _capture(self):
-        beep = lambda kind: qol.beep(kind, self.s.settings.sounds, self.root)
+    def _read(self, advance: bool) -> Optional[Bill]:
+        """Hide this window, optionally click RPV's Next, take the picture and read it."""
+        from . import capture
         self.root.withdraw()
         self.root.update()
-        time.sleep(0.25)  # let the window disappear before the screenshot
+        time.sleep(0.25)  # let the window disappear
         try:
-            from .capture import screenshot
-            frame = screenshot()
+            if advance:
+                self.click(self.next_at["x"], self.next_at["y"])
+                time.sleep(max(0.2, float(self.s.settings.next_click_delay)))
+            frame = capture.screenshot()
         finally:
             self.root.deiconify()
             self.root.attributes("-topmost", True)
-
         self.set_status("Reading…")
+        return self.s.read_screen(frame)
+
+    def _capture_one(self, advance: bool) -> bool:
+        """One bill, from picture to Kaarya. Returns True if auto-Next may go on."""
         try:
-            bill = self.s.read_screen(frame)
+            bill = self._read(advance)
+            # Page 1 of 2: with auto-Next on, turn pages until the one with the amount.
+            pages = 0
+            while bill.more_pages and self.auto_next.get() and self.next_at and pages < 40:
+                pages += 1
+                before = (bill.inv_no, bill.page)
+                bill = self._read(advance=True)
+                if (bill.inv_no, bill.page) == before:
+                    break
         except ScreenChanged as e:
-            beep("error")
-            self.set_status("Screen changed — recalibrate.", RED)
-            messagebox.showerror("Recalibrate needed", str(e), parent=self.root)
-            return
+            self.beep("error")
+            self.set_status("The screen changed. Calibrate again.", RED)
+            messagebox.showerror("Calibrate again", str(e), parent=self.root)
+            return False
         except Exception as e:
-            beep("error")
+            self.beep("error")
             self.set_status(f"Could not read the screen: {e}", RED)
+            return False
+
+        number = self.s.bill_no(bill.inv_no) or "?"
+        if advance and number in self.s.taken and not bill.issues:
+            self.beep("check")
+            self.set_status(f"Stopped: RPV still shows bill {number}.\nThat was the last bill, or Next didn't work.", ORANGE)
+            return False
+        self.beep("check" if bill.issues else "ok")
+        dlg = CheckDialog(self.root, bill, self.s, self.s.save)
+        if dlg.result is None:
+            self.s.skip(bill)
+            self.set_status(f"Not saved: bill {number}.", GREY)
+            self.add_recent(f"{number:8s} not saved", GREY)
+            return False  # the clerk stopped here: auto-Next doesn't run on by itself
+        res, number = dlg.result, self.s.bill_no(bill.inv_no)
+        color = {"saved": GREEN, "practice": ORANGE, "queued": RED}[res.status]
+        where = {"saved": f"SI {res.serial}", "practice": "practice", "queued": "WAITING"}[res.status]
+        self.beep("error" if res.status == "queued" else "ok")
+        self.set_status(f"{res.message}\n{number}  |  {bill.code}  |  {bill.net}", color)
+        self.add_recent(f"{number:8s} {bill.code:7s} {bill.net:>11s}  {where}", color)
+        self.refresh()
+        return True
+
+    # ── buttons ──────────────────────────────────────────────────────────
+
+    def on_correct(self):
+        old = self.s.last_saved
+        if not old or self.busy:
             return
+        bill = Bill(code=str(old["party_code"]), net=f"{float(old['amount']):.2f}",
+                    inv_no=revalidate({"inv_no": str(old["bill_no"])}, self.s.settings, None)[0]["inv_no"])
+        dlg = CheckDialog(self.root, bill, self.s, lambda b, urgent: self.s.correct_last(b.values(), urgent),
+                          title="Correct the last bill", urgent=bool(old.get("urgent")))
+        if dlg.result:
+            self.set_status(dlg.result.message, GREEN)
+            self.add_recent(f"{self.s.bill_no(bill.inv_no):8s} {bill.code:7s} {bill.net:>11s}  corrected", BLUE)
+        self.refresh()
 
-        if bill.needs_review:
-            beep("check")
-            reviewed = ReviewDialog(self.root, bill, self.s).result
-            if reviewed is None:
-                self.s.skip(bill)
-                self.set_status(f"Skipped (invoice {bill.inv_no or '?'}).", GREY)
-                self.add_recent(f"{bill.inv_no or '?':8s} skipped", GREY)
-                return
-            bill = reviewed
+    def on_waiting(self):
+        WaitingDialog(self.root, self.s)
+        self.refresh()
 
-        self.set_status("Checking for duplicates…")
-        dups = self.s.find_duplicates(bill.inv_no)
-        dups_real = [d for d in dups if not d.startswith("(could not")]
-        if dups_real:
-            beep("check")
-            ok = messagebox.askyesno(
-                "Duplicate invoice",
-                f"Invoice {bill.inv_no} is already recorded:\n\n• " + "\n• ".join(dups_real) +
-                "\n\nDid you forget to click Next in RPV?\n\nSave it again anyway?",
-                default="no", icon="warning", parent=self.root)
-            if not ok:
-                self.s.skip(bill, reason="duplicate — not saved")
-                self.set_status(f"Not saved: {bill.inv_no} is a duplicate.", ORANGE)
-                self.add_recent(f"{bill.inv_no:8s} duplicate, not saved", ORANGE)
-                return
-
-        self.set_status("Saving…")
-        result = self.s.save(bill, duplicate_of=dups_real or None)
-        color = {"written": GREEN, "dry_run": ORANGE, "queued": RED}[result.status]
-        beep("ok" if result.status != "queued" else "error")
-        self.set_status(f"{result.message}\n{bill.inv_no}  |  {bill.code}  |  {bill.net}", color)
-        where = {"written": f"row {result.row}", "dry_run": "test", "queued": "waiting"}[result.status]
-        self.add_recent(f"{bill.inv_no:8s} {bill.code:6s} {bill.net:>11s}  {where}", color)
-
-    def on_undo(self):
-        if not self.s.last_written:
-            return
-        row, inv = self.s.last_written
-        if not messagebox.askyesno("Undo", f"Remove {inv} from row {row} of the sheet?", parent=self.root):
-            return
-        try:
-            msg = self.s.undo_last()
-            self.set_status(msg, GREY)
-            self.add_recent(f"{inv:8s} undone (row {row})", GREY)
-        except Exception as e:
-            self.set_status(f"Undo failed: {e}", RED)
-        self.refresh_counts()
-
-    def on_retry(self, quiet: bool = False):
-        if not quiet:
-            self.set_status("Uploading waiting bills…")
-        done, left, msgs = self.s.retry_pending()
-        if done or not quiet:
-            self.set_status(f"Uploaded {done} waiting bill(s), still waiting {left}.",
-                            GREEN if not left else ORANGE)
-        if done:
-            self.add_recent(f"uploaded {done} waiting bill(s)", GREEN)
-        if msgs and not quiet:
-            messagebox.showinfo("Upload results", "\n".join(msgs), parent=self.root)
-        self.refresh_counts()
-
-    def on_open_sheet(self):
-        qol.open_sheet(self.s.settings.spreadsheet_id)
+    def on_sign(self, message: str = ""):
+        if self.s.online:
+            self.s.kaarya.sign_out()
+        elif self.s.kaarya and LoginDialog(self.root, self.s, message).ok:
+            self.set_status(f"Signed in as {self.s.kaarya.user_name}.", GREEN)
+            self._send_waiting()
+        self.refresh()
 
     def on_close(self):
         waiting = len(self.s.queue)
         if waiting and not messagebox.askyesno(
-                "Bills not uploaded",
-                f"{waiting} bill(s) are still waiting to upload. They are saved on this computer "
-                "and will be uploaded next time.\n\nClose anyway?", parent=self.root):
+                "Bills not sent", f"{waiting} bill(s) are not in Kaarya yet. They are kept on this PC and sent "
+                "the next time you sign in here.\n\nClose anyway?", parent=self.root):
             return
-        self._save_position()
+        qol.save_ui_state({"x": self.root.winfo_x(), "y": self.root.winfo_y()})
         self.hotkey.stop()
         self.root.destroy()
 
     # ── timers ───────────────────────────────────────────────────────────
 
+    def _free(self) -> bool:
+        return not self.busy and not self.root.grab_current()
+
     def _poll_hotkey(self):
-        if self.hotkey.pressed() and not self.busy and not self.root.grab_current():
+        if self.hotkey.pressed() and self._free():
             self.on_capture()
         self.root.after(100, self._poll_hotkey)
 
+    def _send_waiting(self):
+        if self.s.online and len(self.s.queue):
+            sent, left, _ = self.s.send_waiting()
+            if sent:
+                self.add_recent(f"sent {sent} waiting bill(s)", GREEN)
+            if left:
+                self.set_status(f"{left} bill(s) still waiting. Open 'Waiting bills' to see why.", ORANGE)
+        self.refresh()
+
     def _background(self):
-        """Reconnect to Google if offline, then upload any waiting bills. Never opens a browser."""
-        if not self.busy and not self.root.grab_current() and not self.s.dry_run:
-            was_online = bool(self.s.sheet and self.s.sheet.connected)
-            if not was_online and self.s.try_reconnect():
-                self.sheet_error.pack_forget()
-                self.refresh_mode()
-                self.add_recent("reconnected to Google Sheets", GREEN)
-            if self.s.sheet and self.s.sheet.connected and len(self.s.queue):
-                self.on_retry(quiet=True)
-        minutes = self.s.settings.auto_upload_minutes
-        if minutes and minutes > 0:
-            self.root.after(int(minutes * 60_000), self._background)
+        if self._free() and not self.s.practice:
+            self._send_waiting()
+        self.root.after(int(self.s.settings.auto_upload_minutes * 60_000), self._background)
 
     def _poll_update(self):
         if not self.updates.done:
             self.root.after(1000, self._poll_update)
         elif self.updates.result:
-            self.update_note.config(text=f"Version {self.updates.result} is available — "
-                                         "close this window and run update.bat")
+            self.update_note.config(text=f"Version {self.updates.result} is available: close this window and run update.bat")
 
     def run(self):
         if self.hotkey.ok:
             self.root.after(100, self._poll_hotkey)
-        minutes = self.s.settings.auto_upload_minutes
-        if minutes and minutes > 0:
-            self.root.after(int(minutes * 60_000), self._background)
-        if len(self.s.queue) and self.s.sheet and self.s.sheet.connected:
-            self.root.after(500, self._offer_retry)
-        self.root.after(1000, self._poll_update)
+        if self.s.settings.auto_upload_minutes and self.s.settings.auto_upload_minutes > 0:
+            self.root.after(int(self.s.settings.auto_upload_minutes * 60_000), self._background)
+        if not self.s.practice and not self.s.online:
+            self.root.after(300, self.on_sign)
+        self.root.after(1500, self._poll_update)
         self.root.mainloop()
         st = self.s.stats
-        print(f"\nSession finished: {st.captured} captured, {st.written} saved, "
-              f"{st.skipped} skipped, {len(self.s.queue)} waiting to upload.")
-
-    def _offer_retry(self):
-        n = len(self.s.queue)
-        if messagebox.askyesno("Bills waiting", f"{n} bill(s) from earlier were not uploaded. Upload now?",
-                               parent=self.root):
-            self.on_retry()
-
-
-class ImportWindow:
-    """
-    Developer tool (not shown to clerks): read bills from RPV PDF printouts, show them,
-    and optionally save them. Mainly used to get exact values for testing the screen OCR.
-    """
-
-    STATUS_TEXT = {"ready": "Ready", "problem": "PROBLEM", "duplicate": "Already recorded",
-                   "saved": "Saved", "queued": "Waiting to upload"}
-
-    def __init__(self, session: Session, paths: Optional[list] = None, parent: Optional[tk.Misc] = None):
-        from tkinter import filedialog, ttk
-        self.s = session
-        self.own_root = parent is None
-        self.win = w = tk.Tk() if parent is None else tk.Toplevel(parent)
-        w.title("Import bills from PDF")
-        if not paths:
-            paths = list(filedialog.askopenfilenames(
-                parent=w, title="Choose the PDF printed from RPV",
-                filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")]))
-        if not paths:
-            w.destroy()
-            self.items = []
-            return
-
-        self.items = self._read(paths)
-
-        top = tk.Frame(w)
-        top.pack(fill="x", padx=10, pady=(10, 4))
-        names = ", ".join(p.split("/")[-1].split("\\")[-1] for p in paths)
-        tk.Label(top, text=f"From: {names}", font=("Arial", 10, "bold")).pack(anchor="w")
-        if session.dry_run:
-            tk.Label(top, text="TEST MODE — nothing is written to the sheet", fg=ORANGE,
-                     font=("Arial", 9, "bold")).pack(anchor="w")
-        elif not (session.sheet and session.sheet.connected):
-            tk.Label(top, text="OFFLINE — bills will be kept locally and uploaded later", fg=RED,
-                     font=("Arial", 9, "bold")).pack(anchor="w")
-
-        cols = ("invoice", "code", "party", "date", "amount", "status")
-        self.tree = t = ttk.Treeview(w, columns=cols, show="headings", height=min(max(len(self.items), 4), 18))
-        for c, label, width, anchor in (("invoice", "Invoice", 80, "w"), ("code", "Code", 60, "w"),
-                                        ("party", "Party", 250, "w"), ("date", "Date", 95, "w"),
-                                        ("amount", "Net amount", 95, "e"), ("status", "Status", 140, "w")):
-            t.heading(c, text=label)
-            t.column(c, width=width, anchor=anchor)
-        t.tag_configure("problem", foreground=RED)
-        t.tag_configure("duplicate", foreground=ORANGE)
-        t.tag_configure("saved", foreground=GREEN)
-        t.tag_configure("queued", foreground=RED)
-        t.pack(fill="both", expand=True, padx=10)
-        t.bind("<<TreeviewSelect>>", self.on_select)
-
-        self.detail = tk.Label(w, text="Click a bill to see its checks.", fg=GREY, justify="left",
-                               wraplength=740, font=("Arial", 9))
-        self.detail.pack(fill="x", padx=10, pady=4)
-
-        bar = tk.Frame(w)
-        bar.pack(pady=(4, 10))
-        self.save_btn = tk.Button(bar, font=("Arial", 11, "bold"), bg="#4CAF50", command=self.on_save)
-        self.save_btn.pack(side="left", padx=6)
-        tk.Button(bar, text="Close", width=10, command=w.destroy).pack(side="left", padx=6)
-        self.summary = tk.Label(w, text="", font=("Arial", 9))
-        self.summary.pack(pady=(0, 8))
-        self.refresh()
-
-        if parent is not None:
-            w.transient(parent)
-            w.grab_set()
-            parent.wait_window(w)
-        else:
-            w.mainloop()
-
-    def _read(self, paths):
-        from .pdf_import import read_pdf
-        bills = []
-        for p in paths:
-            try:
-                bills += read_pdf(p, self.s.settings, self.s.party_codes)
-            except Exception as e:
-                messagebox.showerror("Could not read PDF", f"{p}\n\n{e}", parent=self.win)
-        return self.s.check_import(bills)
-
-    def refresh(self):
-        self.tree.delete(*self.tree.get_children())
-        for i, it in enumerate(self.items):
-            b = it["pdf"].bill
-            self.tree.insert("", "end", iid=str(i), tags=(it["status"],), values=(
-                b.inv_no, b.code, b.name, b.date, b.net, self.STATUS_TEXT[it["status"]]))
-        counts = {k: sum(1 for it in self.items if it["status"] == k) for k in self.STATUS_TEXT}
-        n_ready = counts["ready"]
-        self.save_btn.config(text=f"Save {n_ready} ready bill(s)" if n_ready else "Nothing to save",
-                             state="normal" if n_ready else "disabled")
-        self.summary.config(text=f"{len(self.items)} bills · ready {counts['ready']} · saved {counts['saved']} · "
-                                 f"already recorded {counts['duplicate']} · problems {counts['problem']} · "
-                                 f"waiting to upload {counts['queued']}")
-
-    def on_select(self, _e=None):
-        sel = self.tree.selection()
-        if not sel:
-            return
-        it = self.items[int(sel[0])]
-        pb = it["pdf"]
-        lines = [f"{pb.bill.inv_no} — PDF page(s) {', '.join(map(str, pb.pages))}: {it['detail']}"]
-        if pb.checks:
-            lines.append("Checks passed: " + "; ".join(pb.checks))
-        self.detail.config(text="\n".join(lines), fg=RED if it["status"] == "problem" else GREY)
-
-    def on_save(self):
-        n = sum(1 for it in self.items if it["status"] == "ready")
-        target = "test mode (not written)" if self.s.dry_run else "the sheet"
-        if not messagebox.askyesno("Save bills", f"Save {n} bill(s) to {target}?", parent=self.win):
-            return
-        self.save_btn.config(state="disabled")
-
-        def progress(i, total):
-            self.summary.config(text=f"Saving {i} of {total}…")
-            self.win.update()
-
-        self.s.save_import(self.items, progress)
-        self.refresh()
-        problems = sum(1 for it in self.items if it["status"] in ("problem", "duplicate"))
-        if problems:
-            messagebox.showinfo("Done", f"{problems} bill(s) were not saved — they are shown in red/orange. "
-                                        "Enter those by hand after checking them.", parent=self.win)
+        print(f"\nFinished: {st.captured} captured, {st.saved} saved, {st.skipped} not saved, "
+              f"{len(self.s.queue)} waiting to be sent.")

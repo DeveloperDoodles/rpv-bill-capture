@@ -1,3 +1,3 @@
-"""RPV Bill OCR: reads bill fields from the RPV Viewer screen and writes them to Google Sheets."""
+"""RPV Bill OCR: reads bill fields from the RPV Viewer screen and saves them in Kaarya."""
 
-__version__ = "2.1.0"
+__version__ = "3.0.0"

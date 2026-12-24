@@ -1,8 +1,8 @@
 """
 Local records:
   - Audit log: every capture, what OCR read, what was finally saved, and the crop images.
-  - Pending queue: bills that could not be written to Google Sheets yet (offline, error).
-    They are retried later, so nothing is lost.
+  - Pending queue: bills that could not be sent to Kaarya yet (network or server down).
+    They are sent later, so nothing is lost.
 """
 
 from __future__ import annotations
@@ -70,10 +70,10 @@ class PendingQueue:
                 f.write(json.dumps(it, ensure_ascii=False) + "\n")
         os.replace(tmp, self.path)
 
-    def add(self, bill: dict, timestamp: str, reason: str, allow_duplicate: bool = False) -> dict:
-        item = {"id": uuid.uuid4().hex, "bill": bill, "timestamp": timestamp, "reason": reason,
-                "allow_duplicate": allow_duplicate}
-        items = self.load()
+    def add(self, bill: dict, request_id: str, username: str, urgent: bool, reason: str) -> dict:
+        item = {"id": request_id or uuid.uuid4().hex, "bill": bill, "username": username, "urgent": bool(urgent),
+                "captured_at": datetime.now().isoformat(timespec="seconds"), "reason": reason}
+        items = [it for it in self.load() if it["id"] != item["id"]]
         items.append(item)
         self._save(items)
         return item

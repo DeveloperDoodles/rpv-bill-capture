@@ -1,5 +1,5 @@
 """
-Health check: `python -m rpv_app --doctor` (run.bat option 7).
+Health check: `python -m rpv_app --doctor` (run.bat option 6).
 
 Checks everything the app needs and prints one line per check with what to do about it,
 so a problem on a PC can be found without guessing.
@@ -25,7 +25,7 @@ def _line(status: str, what: str, detail: str = "") -> str:
     return status
 
 
-def run(connect_to_google: bool = True) -> int:
+def run() -> int:
     from .config import (CALIBRATION_FILE, PENDING_FILE, SETTINGS_FILE, load_calibration,
                          load_party_codes, load_settings, tesseract_path)
 
@@ -33,32 +33,37 @@ def run(connect_to_google: bool = True) -> int:
     results = []
 
     v = sys.version_info
-    results.append(_line(OK if v >= (3, 9) else FAIL, f"Python {v.major}.{v.minor}.{v.micro}",
-                         "" if v >= (3, 9) else "Install Python 3.12 (README 3.2)."))
+    results.append(_line(OK if v >= (3, 8) else FAIL, f"Python {v.major}.{v.minor}.{v.micro}",
+                         "" if v >= (3, 8) else "Install Python (see the install folder)."))
 
     missing = []
-    for mod in ("PIL", "pytesseract", "gspread", "google.oauth2", "google_auth_oauthlib"):
+    for mod in ("PIL", "pytesseract", "tkinter"):
         try:
             __import__(mod)
         except ImportError:
             missing.append(mod)
     results.append(_line(FAIL if missing else OK, "Python packages",
-                         f"Missing: {', '.join(missing)} — run setup_windows.bat again." if missing else ""))
+                         f"Missing: {', '.join(missing)} — run INSTALL.bat again." if missing else ""))
 
     # Settings
     settings = None
     if not os.path.exists(SETTINGS_FILE):
-        results.append(_line(FAIL, "settings.json", "Not found — run setup_windows.bat (or --setup)."))
+        results.append(_line(FAIL, "settings.json", "Not found: run Setup (option 5)."))
     try:
         settings = load_settings()
         if os.path.exists(SETTINGS_FILE):
             results.append(_line(OK, "settings.json"))
     except Exception as e:
         results.append(_line(FAIL, "settings.json", str(e)))
-    if settings:
-        results.append(_line(OK if settings.spreadsheet_id else FAIL, "Google Sheet link",
-                             "" if settings.spreadsheet_id else "Not set — run --setup and paste the sheet link."))
-        results.append(_line(OK, f"Computer name: {settings.machine_name or '(Windows computer name)'}"))
+    if settings and not settings.kaarya_url:
+        results.append(_line(FAIL, "Kaarya's address", "Not set: run Setup (option 5)."))
+    elif settings:
+        from .kaarya import KaaryaClient, KaaryaError
+        try:
+            KaaryaClient(settings.kaarya_url, settings.kaarya_ca_file)._call("GET", "/api/health")
+            results.append(_line(OK, f"Kaarya answers at {settings.kaarya_url}"))
+        except KaaryaError as e:
+            results.append(_line(FAIL, f"Kaarya at {settings.kaarya_url}", str(e)))
 
     # Tesseract
     path = tesseract_path(settings) if settings else None
@@ -70,45 +75,22 @@ def run(connect_to_google: bool = True) -> int:
         except Exception as e:
             results.append(_line(FAIL, "Tesseract found but did not run", f"{path}: {e}"))
     else:
-        results.append(_line(FAIL, "Tesseract OCR", "Not found — install it (README 3.1)."))
-
-    # Google login files
-    client_file = settings.oauth_client_file if settings else ""
-    if client_file and os.path.exists(client_file):
-        results.append(_line(OK, "Google client_secret.json"))
-    else:
-        results.append(_line(FAIL, "Google client_secret.json",
-                             f"Missing: {client_file or 'credentials/client_secret.json'} (README 2 and 3.4)."))
-    from .sheet import default_token_path
-    token = (settings.oauth_token_file if settings else "") or default_token_path()
-    results.append(_line(OK if os.path.exists(token) else WARN, "Google login on this PC",
-                         "" if os.path.exists(token) else "Not logged in yet — run option 5 once."))
-
-    # Google connection
-    if connect_to_google and settings and settings.spreadsheet_id and os.path.exists(token):
-        from .sheet import SheetClient
-        sheet = SheetClient(settings)
-        try:
-            sheet.connect(interactive=False)
-            snap = sheet.snapshot()
-            results.append(_line(OK, f"Google Sheet '{sheet.title}' → tab '{settings.worksheet_name}'",
-                                 f"next free row {snap.next_empty_row}; writing as '{sheet.machine}'"))
-        except Exception as e:
-            results.append(_line(FAIL, "Google Sheet connection", str(e)))
+        results.append(_line(FAIL, "Tesseract OCR", "Not found: install it (see the install folder)."))
 
     # Calibration
     cal = load_calibration()
-    if not cal or "regions" not in cal:
-        results.append(_line(FAIL, "Calibration", "Not done — run option 2 with a bill open in RPV."))
+    if not cal or cal.get("mode") != "fields" or "page_no" not in cal.get("regions", {}):
+        results.append(_line(FAIL, "Calibration", "Not done: run option 2 with a bill open in RPV."))
     else:
-        detail = f"mode '{cal.get('mode')}', made {cal.get('created', '?')}"
+        detail = f"made {cal.get('created', '?')}; " \
+                 f"Next button: {'yes' if cal.get('next_button') else 'no'}"
         try:
             from .capture import screenshot
             size = list(screenshot().size)
             if cal.get("screen_size") and size != list(cal["screen_size"]):
                 results.append(_line(FAIL, "Calibration",
                                      f"Screen is now {size[0]}×{size[1]} but calibration was made at "
-                                     f"{cal['screen_size'][0]}×{cal['screen_size'][1]} — calibrate again."))
+                                     f"{cal['screen_size'][0]}×{cal['screen_size'][1]} . Calibrate again."))
             else:
                 results.append(_line(OK, "Calibration", detail))
         except Exception:
@@ -122,7 +104,7 @@ def run(connect_to_google: bool = True) -> int:
         from .store import PendingQueue
         n = len(PendingQueue(PENDING_FILE))
         if n:
-            results.append(_line(WARN, f"{n} bill(s) waiting to upload", "Run option 6 when online."))
+            results.append(_line(WARN, f"{n} bill(s) waiting to upload", "Open the capture window and sign in to send them."))
 
     from . import qol
     latest = qol.latest_version() if (settings is None or settings.check_for_updates) else None

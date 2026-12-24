@@ -6,7 +6,7 @@ import unittest
 from PIL import Image
 
 from rpv_app import capture
-from rpv_app.config import Settings, load_party_codes, load_settings
+from rpv_app.config import Settings, load_party_codes, load_settings, update_settings
 
 
 class TestSettings(unittest.TestCase):
@@ -17,25 +17,24 @@ class TestSettings(unittest.TestCase):
         return path
 
     def test_defaults_without_file(self):
-        s = load_settings("/nonexistent/settings.json")
-        self.assertEqual(s.columns["invoice"], "A")
+        self.assertEqual(load_settings("/nonexistent/settings.json").kaarya_url, "")
 
-    def test_override_merges_columns(self):
-        s = load_settings(self._write({"columns": {"name": "D"}, "_comment": "x"}))
-        self.assertEqual(s.columns["name"], "D")
-        self.assertEqual(s.columns["invoice"], "A")
+    def test_address_is_tidied(self):
+        self.assertEqual(load_settings(self._write({"kaarya_url": "192.168.1.100/sales"})).kaarya_url, "https://192.168.1.100")
+
+    def test_old_google_settings_are_ignored(self):
+        s = load_settings(self._write({"spreadsheet_id": "x", "columns": {"net": "C"}, "machine_name": "Counter 1", "sounds": False}))
+        self.assertFalse(s.sounds)
+
+    def test_update_keeps_other_keys(self):
+        path = self._write({"sounds": False, "spreadsheet_id": "x"})
+        update_settings({"kaarya_url": "https://a"}, path)
+        with open(path) as f:
+            self.assertEqual(json.load(f), {"sounds": False, "kaarya_url": "https://a"})
 
     def test_unknown_key_rejected(self):
         with self.assertRaises(ValueError):
-            load_settings(self._write({"spreadsheet": "typo"}))
-
-    def test_bad_column_rejected(self):
-        with self.assertRaises(ValueError):
-            load_settings(self._write({"columns": {"net": "3"}}))
-
-    def test_same_column_twice_rejected(self):
-        with self.assertRaises(ValueError):
-            load_settings(self._write({"columns": {"name": "A"}}))
+            load_settings(self._write({"kaarya_adress": "typo"}))
 
     def test_party_codes_csv(self):
         fd, path = tempfile.mkstemp(suffix=".csv")
@@ -44,6 +43,38 @@ class TestSettings(unittest.TestCase):
         s = Settings()
         s.party_codes_file = path
         self.assertEqual(load_party_codes(s), {"ABC": "ABC PHARMA", "XY": "XY ASSOCIATES"})
+
+
+class TestUpdate(unittest.TestCase):
+    def _zip(self, files):
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for name, text in files.items():
+                z.writestr("repo-main/" + name, text)
+        return buf.getvalue()
+
+    def test_program_replaced_own_files_kept(self):
+        from rpv_app.update import replace_with
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "rpv_app"))
+        for name in ("settings.json", "rpv_regions.json", "rpv_app/old_module.py"):
+            open(os.path.join(d, name), "w").close()
+        v = replace_with(self._zip({"rpv_app/__init__.py": '__version__ = "9.9.9"', "rpv_app/__main__.py": "", "run.bat": "new",
+                                    "settings.json": "from the zip", "update.bat": "x"}), d)
+        self.assertEqual(v, "9.9.9")
+        self.assertEqual(sorted(os.listdir(d)), ["rpv_app", "rpv_regions.json", "run.bat", "settings.json"])
+        self.assertEqual(os.path.getsize(os.path.join(d, "settings.json")), 0)
+        self.assertFalse(os.path.exists(os.path.join(d, "rpv_app", "old_module.py")))
+
+    def test_wrong_download_changes_nothing(self):
+        from rpv_app.update import replace_with
+        d = tempfile.mkdtemp()
+        for bad in (b"not a zip", self._zip({"readme.txt": "x"})):
+            with self.assertRaises(Exception):
+                replace_with(bad, d)
+        self.assertEqual(os.listdir(d), [])
 
 
 class TestCapture(unittest.TestCase):
