@@ -2,7 +2,7 @@
 Read bills straight from a PDF printed out of RPV ("Microsoft Print to PDF").
 
 The PDF contains the real text, so there is no OCR guessing. Each bill is still
-cross-checked before it is allowed into the sheet:
+cross-checked. Only for developers: it gives the right answers to compare the screen reading with.
   - taxable + GST + Adj + TCS  must equal  Bill Amount
   - Bill Amount − SRCNAmt      must equal  NETAmount
   - the amount in words ("Rupees Thirteen Thousand ... Only") must match
