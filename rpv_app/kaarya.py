@@ -94,7 +94,7 @@ class KaaryaClient:
     def _call(self, method: str, path: str, body: Optional[dict] = None, query: Optional[dict] = None):
         """Returns (HTTP status, decoded JSON). Raises Unreachable when there is no usable answer."""
         if not self.url:
-            raise KaaryaError("The Kaarya address isn't set. Run Setup (run.bat option 6).")
+            raise KaaryaError("The Kaarya address isn't set. Run Setup (run.bat option 5).")
         url = self.url + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
